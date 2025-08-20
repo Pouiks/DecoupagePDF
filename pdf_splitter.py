@@ -14,12 +14,16 @@ import logging
 from typing import List, Dict, Tuple, Optional
 from dataclasses import dataclass
 
-# Configuration du logging
+# Créer le dossier rapports d'abord
+import os
+os.makedirs("rapports", exist_ok=True)
+
+# Configuration du logging SANS emojis pour éviter les erreurs d'encodage
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('pdf_splitting.log'),
+        logging.FileHandler('rapports/pdf_splitting.log', encoding='utf-8'),
         logging.StreamHandler()
     ]
 )
@@ -30,19 +34,26 @@ class Facture:
     pages: List[int]  # Numéros des pages
     proprietaire: str
     lots: List[str]
+    types_lots: Dict[str, str] = None  # Type de chaque lot (Lot/Parking)
     mois_facturation: str = "2T24"  # Deuxième trimestre 2024
     
     def generer_nom_fichier(self) -> str:
-        """Génère le nom de fichier selon la nomenclature"""
-        # Nettoyer le nom du propriétaire
-        nom_clean = re.sub(r'[^\w\s-]', '', self.proprietaire)
-        nom_clean = re.sub(r'\s+', '_', nom_clean.strip())
-        nom_clean = nom_clean.replace('Cher_gestionnaire', '').strip('_')
+        """Génère le nom de fichier selon la nomenclature avec type Lot/Parking"""
+        # Le nom est déjà nettoyé par nettoyer_nom_proprietaire (seulement le NOM)
+        nom_clean = self.proprietaire
         
         # Prendre le premier lot comme référence
-        lot_principal = self.lots[0] if self.lots else "INCONNU"
-        
-        return f"{nom_clean}_{lot_principal}_{self.mois_facturation}.pdf"
+        if self.lots:
+            lot_principal = self.lots[0]
+            # Déterminer le type (Lot ou Parking)
+            if self.types_lots and lot_principal in self.types_lots:
+                type_lot = self.types_lots[lot_principal]
+            else:
+                type_lot = "Lot"  # Par défaut
+            
+            return f"{nom_clean}_{type_lot}_{lot_principal}_{self.mois_facturation}.pdf"
+        else:
+            return f"{nom_clean}_Lot_INCONNU_{self.mois_facturation}.pdf"
 
 class PDFSplitter:
     def __init__(self, pdf_path: str):
@@ -52,28 +63,42 @@ class PDFSplitter:
         self.pages_traitees = 0
         self.output_dir = "factures_decoupees"
         
-        # Créer le dossier de sortie
+        # Créer les dossiers nécessaires
         os.makedirs(self.output_dir, exist_ok=True)
+        os.makedirs("rapports", exist_ok=True)
         
     def nettoyer_nom_proprietaire(self, text: str) -> Optional[str]:
-        """Extrait et nettoie le nom du propriétaire"""
+        """Extrait et nettoie le NOM du propriétaire (sans prénom)"""
+        # Patterns pour extraire le nom de famille uniquement
         patterns = [
+            # Format "Monsieur/Madame NOM Prénom" ou "M./Mme NOM Prénom" - prendre seulement le NOM
+            r"(?:Monsieur|Madame|M\.|Mme)\s+([A-ZÀ-ÿ]+)",
+            # Format "NOM Prénom" - prendre seulement le premier mot (NOM)
+            r"\b([A-ZÀ-ÿ]{3,})\s+[A-ZÀ-ÿ][a-zà-ÿ]{2,}\b",
+            # Résidence avec nom complet - prendre le premier mot
             r"Résidence\s*:\s*([A-ZÀ-ÿ\s\-'&]+?)(?:\n|Montpellier)",
+            # Pour le compte de avec nom complet - prendre le premier mot  
             r"Pour le compte de\s*:\s*\n?\s*([A-ZÀ-ÿ\s\-'&]+?)(?:\n|Montpellier)",
+            # Après GLOBAL EXPLOITATION - prendre le premier mot
             r"GLOBAL EXPLOITATION\s*\n([A-ZÀ-ÿ\s\-'&]+?)\n",
-            r"Résidence\s*:\s*([^\n]+)",
-            r"Pour le compte de\s*:\s*([^\n]+)",
         ]
         
-        for pattern in patterns:
+        for i, pattern in enumerate(patterns):
             try:
                 matches = re.findall(pattern, text, re.MULTILINE | re.IGNORECASE)
                 for match in matches:
-                    nom = match.strip()
-                    if (len(nom) > 2 and 
-                        not nom.startswith('CS ') and
-                        not nom.startswith('172 ') and
-                        'GLOBAL EXPLOITATION' not in nom):
+                    if i < 2:  # Patterns qui retournent directement le NOM
+                        nom = match.strip()
+                    else:  # Patterns qui retournent le texte complet - prendre le premier mot
+                        nom = match.strip().split()[0] if match.strip() else ""
+                        
+                    # Valider le résultat
+                    if (len(nom) >= 3 and 
+                        nom.isupper() and  # Le nom doit être en majuscules
+                        not nom.startswith('CS') and 
+                        not nom.startswith('172') and
+                        'GLOBAL' not in nom and
+                        'EXPLOITATION' not in nom):
                         return nom
             except:
                 continue
@@ -112,17 +137,48 @@ class PDFSplitter:
         
         return list(set(lots_valides))
     
+    def determiner_type_lots_par_tva(self, text: str, lots: List[str]) -> Dict[str, str]:
+        """Détermine le type de chaque lot (Lot/Parking) basé sur la TVA"""
+        types_lots = {}
+        
+        # Par défaut, considérer comme appartement (Lot)
+        for lot in lots:
+            types_lots[lot] = "Lot"
+        
+        # Chercher les mentions de TVA 20% qui indiquent un parking
+        patterns_tva_20 = [
+            r"20[,\.]00\s*%",  # 20,00% ou 20.00%
+            r"TVA\s+20[,\.]00",  # TVA 20,00
+            r"20[,\.]00\s+\d+[,\.]\d+",  # 20,00 suivi d'un montant
+            r"\b20[,\.]00\b",  # 20,00 comme nombre isolé
+            r"TVA.*?20%",  # TVA quelque part avec 20%
+            r"Parking|PARKING|parking",  # Mention explicite de parking
+        ]
+        
+        # Si on trouve TVA 20% ou mention parking, marquer les lots comme parkings
+        for pattern in patterns_tva_20:
+            if re.search(pattern, text, re.IGNORECASE):
+                for lot in lots:
+                    types_lots[lot] = "Parking"
+                break
+        
+        return types_lots
+    
     def est_page_facture(self, text: str) -> bool:
         """Détermine si une page est une page de facture"""
         return "Facture émise par : GLOBAL EXPLOITATION" in text
     
     def analyser_page(self, page_text: str, page_num: int) -> Dict:
         """Analyse une page et extrait les informations"""
+        lots = self.extraire_lots(page_text)
+        types_lots = self.determiner_type_lots_par_tva(page_text, lots)
+        
         return {
             'page': page_num,
             'est_facture': self.est_page_facture(page_text),
             'proprietaire': self.nettoyer_nom_proprietaire(page_text),
-            'lots': self.extraire_lots(page_text),
+            'lots': lots,
+            'types_lots': types_lots,
             'texte': page_text
         }
     
@@ -155,7 +211,8 @@ class PDFSplitter:
             facture = Facture(
                 pages=[page['page']],
                 proprietaire=page['proprietaire'],
-                lots=page['lots']
+                lots=page['lots'],
+                types_lots=page.get('types_lots', {})
             )
             
             # Regarder les pages suivantes pour voir si elles appartiennent à la même facture
@@ -175,6 +232,9 @@ class PDFSplitter:
                     if page_suivante['lots']:
                         facture.lots.extend(page_suivante['lots'])
                         facture.lots = list(set(facture.lots))  # Supprimer doublons
+                        # Fusionner les types de lots
+                        if page_suivante.get('types_lots'):
+                            facture.types_lots.update(page_suivante['types_lots'])
                 elif not page_suivante['proprietaire'] and not page_suivante['lots']:
                     # Page possiblement liée (continuation sans infos)
                     facture.pages.append(page_suivante['page'])
@@ -215,7 +275,7 @@ class PDFSplitter:
             with open(chemin_fichier, 'wb') as output_file:
                 pdf_writer.write(output_file)
             
-            logging.info(f"✅ PDF créé: {nom_fichier} ({len(facture.pages)} pages)")
+            logging.info(f"PDF cree: {nom_fichier} ({len(facture.pages)} pages)")
             return True
             
         except Exception as e:
@@ -226,26 +286,26 @@ class PDFSplitter:
                 'lots': str(facture.lots),
                 'erreur': str(e)
             })
-            logging.error(f"❌ Erreur création PDF pour {facture.proprietaire}: {e}")
+            logging.error(f"Erreur creation PDF pour {facture.proprietaire}: {e}")
             return False
     
     def traiter_pdf(self):
         """Traite le PDF principal et crée les fichiers individuels"""
-        logging.info(f"🚀 Début du découpage du fichier: {self.pdf_path}")
+        logging.info(f"DEBUT du decoupage du fichier: {self.pdf_path}")
         
         try:
             with open(self.pdf_path, 'rb') as file:
                 pdf_reader = PyPDF2.PdfReader(file)
                 total_pages = len(pdf_reader.pages)
-                logging.info(f"📄 Nombre total de pages: {total_pages}")
+                logging.info(f"Nombre total de pages: {total_pages}")
                 
                 # Étape 1: Analyser toutes les pages
-                logging.info("🔍 Analyse des pages...")
+                logging.info("Analyse des pages...")
                 pages_analysees = []
                 
                 for page_num, page in enumerate(pdf_reader.pages, 1):
                     if page_num % 1000 == 0:
-                        logging.info(f"  📊 Analysé {page_num}/{total_pages} pages")
+                        logging.info(f"  Analyse {page_num}/{total_pages} pages")
                     
                     try:
                         text = page.extract_text()
@@ -271,25 +331,25 @@ class PDFSplitter:
                         })
                 
                 # Étape 2: Grouper en factures
-                logging.info("📋 Regroupement en factures...")
+                logging.info("Regroupement en factures...")
                 self.factures = self.grouper_pages_par_facture(pages_analysees)
-                logging.info(f"📊 {len(self.factures)} factures identifiées")
+                logging.info(f"{len(self.factures)} factures identifiees")
                 
                 # Étape 3: Créer les PDFs individuels
-                logging.info("✂️ Création des PDFs individuels...")
+                logging.info("Creation des PDFs individuels...")
                 pdfs_crees = 0
                 
                 for i, facture in enumerate(self.factures, 1):
                     if i % 100 == 0:
-                        logging.info(f"  📊 Traité {i}/{len(self.factures)} factures")
+                        logging.info(f"  Traite {i}/{len(self.factures)} factures")
                     
                     if self.creer_pdf_facture(facture, pdf_reader):
                         pdfs_crees += 1
                 
-                logging.info(f"✅ {pdfs_crees} PDFs créés avec succès")
+                logging.info(f"{pdfs_crees} PDFs crees avec succes")
                 
         except Exception as e:
-            logging.error(f"❌ Erreur critique: {e}")
+            logging.error(f"Erreur critique: {e}")
             self.anomalies.append({
                 'page': 0,
                 'type': f'Erreur critique: {str(e)}',
@@ -301,7 +361,7 @@ class PDFSplitter:
     def generer_rapport_anomalies(self):
         """Génère un rapport détaillé des anomalies"""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        fichier_rapport = f"rapport_anomalies_{timestamp}.csv"
+        fichier_rapport = f"rapports/rapport_anomalies_{timestamp}.csv"
         
         with open(fichier_rapport, 'w', newline='', encoding='utf-8-sig') as f:
             writer = csv.writer(f)
@@ -318,7 +378,7 @@ class PDFSplitter:
                 ])
         
         # Générer aussi un résumé
-        fichier_resume = f"resume_traitement_{timestamp}.csv"
+        fichier_resume = f"rapports/resume_traitement_{timestamp}.csv"
         with open(fichier_resume, 'w', newline='', encoding='utf-8-sig') as f:
             writer = csv.writer(f)
             writer.writerow(['Métrique', 'Valeur'])
@@ -336,10 +396,10 @@ def main():
     pdf_file = "2T24.pdf"
     
     if not os.path.exists(pdf_file):
-        print(f"❌ Fichier {pdf_file} non trouvé")
+        print(f"Fichier {pdf_file} non trouve")
         return
     
-    print("✂️ Découpeur de factures PDF trimestrielles")
+    print("DECOUPEUR DE FACTURES PDF TRIMESTRIELLES")
     print("=" * 50)
     
     splitter = PDFSplitter(pdf_file)
@@ -347,19 +407,19 @@ def main():
     
     rapport_anomalies, resume = splitter.generer_rapport_anomalies()
     
-    print(f"\n📊 Résumé du découpage:")
-    print(f"• Pages analysées: {splitter.pages_traitees}")
-    print(f"• Factures identifiées: {len(splitter.factures)}")
-    print(f"• PDFs créés: {len([f for f in os.listdir(splitter.output_dir) if f.endswith('.pdf')])}")
-    print(f"• Anomalies détectées: {len(splitter.anomalies)}")
-    print(f"\n📁 Dossier de sortie: {splitter.output_dir}/")
-    print(f"📋 Rapport d'anomalies: {rapport_anomalies}")
-    print(f"📈 Résumé: {resume}")
+    print(f"\nRESUME DU DECOUPAGE:")
+    print(f"• Pages analysees: {splitter.pages_traitees}")
+    print(f"• Factures identifiees: {len(splitter.factures)}")
+    print(f"• PDFs crees: {len([f for f in os.listdir(splitter.output_dir) if f.endswith('.pdf')])}")
+    print(f"• Anomalies detectees: {len(splitter.anomalies)}")
+    print(f"\nDossier de sortie: {splitter.output_dir}/")
+    print(f"Rapport d'anomalies: {rapport_anomalies}")
+    print(f"Resume: {resume}")
     
     if splitter.anomalies:
-        print(f"\n⚠️ Consultez le rapport d'anomalies pour améliorer le traitement")
+        print(f"\nATTENTION: Consultez le rapport d'anomalies pour ameliorer le traitement")
     
-    print(f"\n✅ Découpage terminé !")
+    print(f"\nDECOUPAGE TERMINE !")
 
 if __name__ == "__main__":
     main()
